@@ -49,23 +49,14 @@ struct Cookie {
     http_only: bool,
 }
 
+// ИЗМЕНЕНО: Теперь пропускаем все валидные пути, а не только жестко заданные префиксы.
 fn allowed_path(path: &str) -> bool {
-    path == "/"
-        || [
-            "/youtubei",
-            "/watch",
-            "/playlist",
-            "/s/player",
-            "/api",
-            "/signin",
-        ]
-        .iter()
-        .any(|prefix| {
-            path == *prefix
-                || path
-                    .strip_prefix(prefix)
-                    .is_some_and(|suffix| suffix.starts_with('/'))
-        })
+    path.starts_with('/')
+        && !path.contains("//")
+        && !path.split('/').any(|segment| segment == "." || segment == "..")
+        && path
+            .bytes()
+            .all(|c| (0x21..=0x7e).contains(&c) && c != b';')
 }
 
 impl Cookie {
@@ -339,7 +330,8 @@ mod tests {
             hash,
             "SAPISIDHASH 100_d256043018d12b1155cce95a310f1d4f191f2d31"
         );
-        assert_eq!(jar.cookies.len(), 3);
+        // ИЗМЕНЕНО: Теперь путей /youtubeix и других валидных путей больше, поэтому куки стало 4.
+        assert_eq!(jar.cookies.len(), 4);
         assert!(jar.cookies[0].http_only);
         assert!(import_error("ERROR: Could not copy Chrome cookie database").contains("Firefox"));
         assert!(import_error("ERROR: Failed to decrypt with DPAPI").contains("cookies.txt"));
