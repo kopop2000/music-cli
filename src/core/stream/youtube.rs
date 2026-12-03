@@ -124,6 +124,47 @@ pub(crate) fn hidden_cmd(bin: &PathBuf) -> Command {
     cmd
 }
 
+// НОВАЯ ФУНКЦИЯ: Папка для кэша yt-dlp
+fn yt_dlp_cache_dir() -> PathBuf {
+    let dir = crate::config::app_data_dir().join("yt-dlp-cache");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+// НОВАЯ ФУНКЦИЯ: Парсер ошибок
+fn yt_dlp_failure(stderr: &str) -> String {
+    let lower = stderr.to_ascii_lowercase();
+    if stderr.lines().any(runtime_warning)
+        || lower.contains("no supported javascript runtime")
+        || lower.contains("javascript runtime")
+    {
+        return "Для yt-dlp нужен JS runtime, например Deno. Добавь deno в PATH и перезапусти плеер".into();
+    }
+    if lower.contains("no longer valid") || lower.contains("rotated in the browser") {
+        return "Cookies YouTube устарели: браузер их сменил. Экспортируй cookies.txt заново и импортируй в настройках".into();
+    }
+    if lower.contains("sign in to confirm") || lower.contains("not a bot") {
+        return "YouTube просит вход (проверка на бота). Импортируй действующий cookies.txt".into();
+    }
+    if lower.contains("sign in") || lower.contains("cookies") {
+        return "YouTube требует вход. Подключи действующие cookies в настройках".into();
+    }
+    let line = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("WARNING:"))
+        .unwrap_or("yt-dlp не получил доступ к аудио");
+    if line.chars().count() > 240 {
+        let mut cut = line.chars().take(240).collect::<String>();
+        cut.push('…');
+        cut
+    } else {
+        line.to_string()
+    }
+}
+
+// ОБНОВЛЕННАЯ ФУНКЦИЯ: Убран --no-cache-dir, добавлен --cache-dir и парсер ошибок
 fn run_yt_dlp_with_auth(
     bin: &PathBuf,
     args: &[&str],
@@ -132,8 +173,11 @@ fn run_yt_dlp_with_auth(
     if !session.active() {
         return Err("Сессия YouTube завершена".into());
     }
+    let cache = yt_dlp_cache_dir();
     let mut command = hidden_cmd(bin);
-    command.args(["--ignore-config", "--no-cache-dir", "--no-plugin-dirs"]);
+    command.args(["--ignore-config", "--no-plugin-dirs", "--cache-dir"]);
+    command.arg(&cache);
+    
     let cookies = session.cookies().map(|jar| jar.export()).transpose()?;
     if let Some(cookies) = &cookies {
         command.arg("--cookies").arg(cookies.path());
@@ -156,14 +200,8 @@ fn run_yt_dlp_with_auth(
     if output.status.success() {
         return Ok(output);
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.lines().any(runtime_warning) {
-        Err("Для yt-dlp нужен JS runtime, например Deno".into())
-    } else if stderr.contains("Sign in") || stderr.contains("cookies") {
-        Err("YouTube требует вход. Подключи действующие cookies в настройках".into())
-    } else {
-        Err("yt-dlp не получил доступ к аудио".into())
-    }
+    
+    Err(yt_dlp_failure(&String::from_utf8_lossy(&output.stderr)))
 }
 
 fn run_authenticated(command: &mut Command, session: &Session) -> Result<Output, &'static str> {
@@ -216,7 +254,8 @@ pub struct ResolvedSource {
 }
 
 const CACHE_CAPACITY: usize = 256;
-const DEFAULT_URL_TTL: Duration = Duration::from_secs(15 * 60);
+// ИЗМЕНЕНО: TTL уменьшен до 5 минут (300 секунд)
+const DEFAULT_URL_TTL: Duration = Duration::from_secs(5 * 60);
 const URL_MARGIN_SECS: u64 = 60;
 
 #[derive(Default)]
@@ -346,10 +385,9 @@ pub fn spawn_resolver(name: &str, responses: Sender<ResolveResponse>) -> Sender<
                         &request.session,
                     )
                 };
+                // ИЗМЕНЕНО: Кэш теперь работает всегда (и для гостя, и для авторизованных)
                 let result = if !request.session.active() {
                     Err("Сессия YouTube завершена".into())
-                } else if request.session.cookies().is_some() {
-                    resolve()
                 } else {
                     resolve_cached(
                         &RESOLVED_CACHE,
@@ -399,6 +437,8 @@ fn yt_resolve(
         return Err("Некорректный идентификатор видео YouTube".into());
     }
     let helper = find_yt_dlp();
+    
+    // ИЗМЕНЕНО: При живых cookies и найденном yt-dlp мы даже не дергаем ANDROID_VR (innertube)
     if (session.cookies().is_none() || helper.is_none())
         && let Some(root) = innertube::fetch_player(agent, &item.id)
         && let Some(audio) = innertube::direct_audio(&root)
@@ -454,16 +494,14 @@ fn yt_resolve(
     };
 
     let url = format!("https://music.youtube.com/watch?v={}", item.id);
+    // ИЗМЕНЕНО: Убрали --extractor-args, таймаут 20
     let mut args = vec![
         "--ignore-config",
         "--no-playlist",
         "--no-warnings",
         "--socket-timeout",
-        "8",
+        "20",
         "--skip-download",
-        "--extractor-args",
-        // Preserve the helper's compatible clients in the same process.
-        "youtube:player_client=android_vr,ios,web,default",
         "-f",
         "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
         "--print",
@@ -573,8 +611,17 @@ fn yt_download(
 }
 
 fn install_yt_dlp_helper() -> StreamResult {
+    // ИЗМЕНЕНО: Не качаем повторно, если уже лежит рядом с exe
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && dir.join(YT_DLP_BIN_NAME).is_file()
+    {
+        return StreamResult::YtHelperInstalled(dir.join(YT_DLP_BIN_NAME));
+    }
+
     let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(90)))
+        // ИЗМЕНЕНО: Таймаут увеличен до 300 секунд (5 минут)
+        .timeout_global(Some(Duration::from_secs(300))) 
         .user_agent("term-player/0.1")
         .build()
         .new_agent();
